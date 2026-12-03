@@ -149,14 +149,25 @@ func TestEndToEndSmoke(t *testing.T) {
 	baseURL := "http://telemetryd.local"
 
 	// 1. Liveness & readiness probes.
+	expectedProbeStatus := map[string]string{
+		"/healthz": "ok",
+		"/readyz":  "ready",
+	}
 	for _, path := range []string{"/healthz", "/readyz"} {
 		resp, err := client.Get(baseURL + path)
 		if err != nil {
 			t.Fatalf("GET %s: %v", path, err)
 		}
+		var probe struct {
+			Status string `json:"status"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&probe); err != nil {
+			_ = resp.Body.Close()
+			t.Fatalf("decode GET %s response: %v", path, err)
+		}
 		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("GET %s expected 200, got %d", path, resp.StatusCode)
+		if resp.StatusCode != http.StatusOK || probe.Status != expectedProbeStatus[path] {
+			t.Fatalf("GET %s expected 200/%q, got %d/%q", path, expectedProbeStatus[path], resp.StatusCode, probe.Status)
 		}
 	}
 
@@ -184,8 +195,12 @@ func TestEndToEndSmoke(t *testing.T) {
 		t.Fatalf("decode POST /ingest response: %v", err)
 	}
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusAccepted || !ingestResp.OutboxEmitted {
-		t.Fatalf("POST /ingest unexpected response: status=%d emitted=%v", resp.StatusCode, ingestResp.OutboxEmitted)
+	if resp.StatusCode != http.StatusAccepted || !ingestResp.OutboxEmitted ||
+		ingestResp.State.EvseUID != target.UID ||
+		ingestResp.State.Freshness != ingest.FreshnessLive ||
+		ingestResp.State.EffectiveStatus != ingest.StatusAvailable ||
+		ingestResp.State.AvailablePowerKW != target.MaxPowerKW {
+		t.Fatalf("POST /ingest unexpected response: status=%d emitted=%v state=%+v", resp.StatusCode, ingestResp.OutboxEmitted, ingestResp.State)
 	}
 
 	// 3. Query GET /evses/{uid} and verify LIVE state.
@@ -199,7 +214,10 @@ func TestEndToEndSmoke(t *testing.T) {
 		t.Fatalf("decode GET /evses response: %v", err)
 	}
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || state.Freshness != ingest.FreshnessLive || state.EffectiveStatus != ingest.StatusAvailable {
+	if resp.StatusCode != http.StatusOK || !state.Live ||
+		state.Freshness != ingest.FreshnessLive ||
+		state.EffectiveStatus != ingest.StatusAvailable ||
+		state.AvailablePowerKW != target.MaxPowerKW {
 		t.Fatalf("unexpected EVSE state: status=%d state=%+v", resp.StatusCode, state)
 	}
 
@@ -220,7 +238,15 @@ func TestEndToEndSmoke(t *testing.T) {
 		t.Fatalf("expected 1 outbox event, got status=%d len=%d", resp.StatusCode, len(outboxResp.Events))
 	}
 	ev := outboxResp.Events[0]
-	if ev.Topic != ingest.TopicAvailabilityChanged || ev.Headers["ce_subject"] != target.UID {
+	if ev.Topic != ingest.TopicAvailabilityChanged ||
+		ev.Key != target.UID ||
+		ev.Headers["ce_subject"] != target.UID ||
+		ev.Headers["ce_source"] != "telemetry" ||
+		ev.Headers["correlationid"] != "tel-1-smoke" ||
+		ev.Payload.Freshness != ingest.FreshnessLive ||
+		ev.Payload.EffectiveStatus != ingest.StatusAvailable ||
+		!ev.Payload.Live ||
+		ev.Payload.AvailablePowerKW != target.MaxPowerKW {
 		t.Fatalf("unexpected outbox event: %+v", ev)
 	}
 
@@ -255,7 +281,10 @@ func TestEndToEndSmoke(t *testing.T) {
 		t.Fatalf("decode GET /summary: %v", err)
 	}
 	_ = resp.Body.Close()
-	if summary["live_count"] != float64(1) || summary["active_outages"] != float64(1) || summary["outbox_pending_count"] != float64(2) {
+	if summary["live_count"] != float64(1) ||
+		summary["active_outages"] != float64(1) ||
+		summary["outbox_pending_count"] != float64(2) ||
+		summary["availability_topic_name"] != ingest.TopicAvailabilityChanged {
 		t.Fatalf("unexpected summary after outage: %+v", summary)
 	}
 
@@ -272,5 +301,47 @@ func TestEndToEndSmoke(t *testing.T) {
 	_ = resp.Body.Close()
 	if summary["stale_count"] != float64(1) || summary["live_count"] != float64(0) || summary["outbox_pending_count"] != float64(3) {
 		t.Fatalf("unexpected summary after staleness: %+v", summary)
+	}
+
+	// 7. Verify GET /evses/{uid} and GET /outbox reflect the STALE / UNKNOWN transition.
+	resp, err = client.Get(baseURL + "/evses/" + target.UID)
+	if err != nil {
+		t.Fatalf("GET /evses/%s after staleness: %v", target.UID, err)
+	}
+	var staleState ingest.EVSEState
+	if err := json.NewDecoder(resp.Body).Decode(&staleState); err != nil {
+		_ = resp.Body.Close()
+		t.Fatalf("decode stale GET /evses response: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || staleState.Live ||
+		staleState.Freshness != ingest.FreshnessStale ||
+		staleState.EffectiveStatus != ingest.StatusUnknown ||
+		staleState.RawStatus != ingest.StatusOutOfOrder {
+		t.Fatalf("unexpected stale EVSE state: status=%d state=%+v", resp.StatusCode, staleState)
+	}
+
+	resp, err = client.Get(baseURL + "/outbox")
+	if err != nil {
+		t.Fatalf("GET /outbox after staleness: %v", err)
+	}
+	var staleOutbox struct {
+		Events []ingest.OutboxEvent `json:"events"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&staleOutbox); err != nil {
+		_ = resp.Body.Close()
+		t.Fatalf("decode stale GET /outbox response: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(staleOutbox.Events) != 3 {
+		t.Fatalf("expected 3 outbox events after staleness, got status=%d len=%d", resp.StatusCode, len(staleOutbox.Events))
+	}
+	staleEv := staleOutbox.Events[2]
+	if staleEv.Topic != ingest.TopicAvailabilityChanged ||
+		staleEv.Key != target.UID ||
+		staleEv.Payload.Freshness != ingest.FreshnessStale ||
+		staleEv.Payload.EffectiveStatus != ingest.StatusUnknown ||
+		staleEv.Payload.Live {
+		t.Fatalf("unexpected stale outbox event: %+v", staleEv)
 	}
 }
