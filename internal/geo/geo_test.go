@@ -31,3 +31,15 @@ func TestDegenerateLines(t *testing.T) {
 		t.Fatalf("single point at the same place: %v", d)
 	}
 }
+
+func TestDistanceM(t *testing.T) {
+	a := Point{Lat: 40.0, Lon: 29.0}
+	if d := DistanceM(a, a); d != 0 {
+		t.Fatalf("distance to same point = %v, want 0", d)
+	}
+	b := Point{Lat: 41.0, Lon: 29.0}
+	got := DistanceM(a, b)
+	if math.Abs(got-111195.0) > 20 {
+		t.Fatalf("1 deg latitude distance = %.1f m, want ~111195 m", got)
+	}
+}

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"net"
 	"net/http"
 	"os"
@@ -113,17 +112,10 @@ func TestEndToEndSmoke(t *testing.T) {
 
 	srv := NewServer(ingest.NewStore(), history.NewStore(0), clock)
 	ln := newPipeListener()
-	httpSrv := &http.Server{
-		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 5 * time.Second,
-	}
+	ctx, cancel := context.WithCancel(context.Background())
 	serveErr := make(chan error, 1)
 	go func() {
-		err := httpSrv.Serve(ln)
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			serveErr <- err
-		}
-		close(serveErr)
+		serveErr <- serve(ctx, ln, srv)
 	}()
 
 	transport := &http.Transport{
@@ -136,13 +128,9 @@ func TestEndToEndSmoke(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		transport.CloseIdleConnections()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := httpSrv.Shutdown(ctx); err != nil {
-			t.Errorf("http server shutdown: %v", err)
-		}
+		cancel()
 		if err := <-serveErr; err != nil {
-			t.Errorf("http server serve error: %v", err)
+			t.Errorf("telemetryd serve shutdown error: %v", err)
 		}
 	})
 
@@ -294,13 +282,14 @@ func TestEndToEndSmoke(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /summary after staleness: %v", err)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&summary); err != nil {
+	var staleSummary map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&staleSummary); err != nil {
 		_ = resp.Body.Close()
 		t.Fatalf("decode stale GET /summary: %v", err)
 	}
 	_ = resp.Body.Close()
-	if summary["stale_count"] != float64(1) || summary["live_count"] != float64(0) || summary["outbox_pending_count"] != float64(3) {
-		t.Fatalf("unexpected summary after staleness: %+v", summary)
+	if staleSummary["stale_count"] != float64(1) || staleSummary["live_count"] != float64(0) || staleSummary["outbox_pending_count"] != float64(3) {
+		t.Fatalf("unexpected summary after staleness: %+v", staleSummary)
 	}
 
 	// 7. Verify GET /evses/{uid} and GET /outbox reflect the STALE / UNKNOWN transition.
