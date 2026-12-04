@@ -2,6 +2,7 @@
 
 Corridor EVSE spatial indexing, live availability ingestion, fault/occupancy history, and EPDK station reconciliation for the İstanbul–Bodrum EV Plug & Charge corridor pilot.
 
+**Owning squad:** TEL Telemetry (`telemetry-agent`, Kaneo board `TEL`)  
 **Runtime:** Go (standard library only; zero external module dependencies), PostgreSQL with TimescaleDB and PostGIS, Redis-compatible cache, Kafka (`ev.telemetry.evse-availability-changed.v1`).
 
 ## Capabilities
@@ -16,17 +17,26 @@ Corridor EVSE spatial indexing, live availability ingestion, fault/occupancy his
 | `cmd/corridor-index` | Deterministic CLI producing the corridor EVSE index JSON | `C-01` |
 | `cmd/telemetryd` | HTTP server exposing `/healthz`, `/readyz`, `/summary`, `/ingest`, `/evses/{uid}`, and `/outbox` | `T-CP-10` |
 
-## Quickstart
+## How to Run
 
 ```bash
-# Run static checks and race-enabled unit tests offline
-GOPROXY=off go vet ./... && GOPROXY=off go test -race ./...
-
 # Build the corridor index on sample data
 go run ./cmd/corridor-index --evse testdata/evse-sample.json --out index.json
 
-# Start the telemetry HTTP service
+# Start the telemetry HTTP service (default :8080)
 go run ./cmd/telemetryd --addr :8080
+```
+
+## How to Test
+
+```bash
+# Verify formatting, static checks, and all unit + end-to-end tests offline
+test -z "$(gofmt -l .)"
+GOPROXY=off go vet ./...
+GOPROXY=off go test -race ./...
+
+# Run the end-to-end walking-skeleton smoke test directly
+GOPROXY=off go test -v -race -run TestEndToEndSmoke ./cmd/telemetryd
 ```
 
 ## HTTP Endpoints (`telemetryd`)
